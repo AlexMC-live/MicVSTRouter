@@ -1,0 +1,97 @@
+name: Publish Windows release
+
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release tag, for example v1.0.0
+        required: true
+      build_run:
+        description: Successful Build Windows exe run ID
+        required: true
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: publish-windows-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/checkout@v4
+        with:
+          repository: juce-framework/JUCE
+          ref: 8.0.4
+          path: .juce-notices
+          persist-credentials: false
+
+      - name: Package and publish the verified Windows build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version || 'v1.0.0' }}
+          BUILD_RUN: ${{ inputs.build_run || '49137687291' }}
+        run: |
+          set -euo pipefail
+
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$BUILD_RUN" =~ ^[0-9]+$ ]]
+
+          if gh release view "$VERSION" > /dev/null 2>&1; then
+            echo "Release $VERSION is already published."
+            exit 0
+          fi
+
+          build_info="$(gh run view "$BUILD_RUN" --json headSha,conclusion,workflowName)"
+          jq -e '.conclusion == "success" and .workflowName == "Build Windows exe"' <<< "$build_info" > /dev/null
+          source_commit="$(jq -er '.headSha' <<< "$build_info")"
+          git diff --exit-code "$source_commit" "$GITHUB_SHA" -- src CMakeLists.txt build.bat .github/workflows/build.yml
+
+          package_root="$RUNNER_TEMP/package"
+          package="$package_root/MicVSTRouter"
+          gh run download "$BUILD_RUN" --name MicVSTRouter --dir "$package"
+          test -s "$package/MicVSTRouter.exe"
+          test -s "$package/VST3Scanner.exe"
+          cp README.md README.ru.md LICENSE "$package/"
+
+          notices="$package/third-party"
+          mkdir "$notices"
+          cp .juce-notices/LICENSE.md "$notices/JUCE.md"
+          cp .juce-notices/modules/juce_audio_processors/format_types/VST3_SDK/LICENSE.txt "$notices/VST3.txt"
+          cp '.juce-notices/modules/juce_audio_formats/codecs/flac/Flac Licence.txt' "$notices/FLAC.txt"
+          cp '.juce-notices/modules/juce_audio_formats/codecs/oggvorbis/Ogg Vorbis Licence.txt' "$notices/Ogg-Vorbis.txt"
+          cp .juce-notices/modules/juce_graphics/fonts/harfbuzz/COPYING "$notices/HarfBuzz.txt"
+          cp .juce-notices/modules/juce_graphics/unicode/sheenbidi/LICENSE "$notices/SheenBidi.txt"
+          cp .juce-notices/modules/juce_graphics/image_formats/pnglib/LICENSE "$notices/libpng.txt"
+          cp .juce-notices/modules/juce_graphics/image_formats/jpglib/README "$notices/libjpeg.txt"
+
+          asset="MicVSTRouter-${VERSION}-windows-x64.zip"
+          (cd "$package_root" && zip -qr "$asset" MicVSTRouter)
+          (cd "$package_root" && sha256sum "$asset" > "$asset.sha256")
+
+          project_url="https://github.com/$GITHUB_REPOSITORY"
+          notes="$package_root/release-notes.md"
+          cat > "$notes" <<EOF
+          MicVSTRouter for Windows x64 processes microphone audio through VST3 effects and routes it to Discord, OBS, games, and other apps over a virtual cable.
+
+          1. Download and extract **$asset**.
+          2. Install VB-Cable and any 64-bit VST3 effects you want to use.
+          3. Keep both executables in the same folder and run **MicVSTRouter.exe**.
+
+          [Setup instructions]($project_url) · [Windows build]($project_url/actions/runs/$BUILD_RUN) · [Corresponding source]($project_url/archive/refs/tags/$VERSION.zip)
+          EOF
+
+          gh release create "$VERSION" "$package_root/$asset" "$package_root/$asset.sha256" \
+            --target "$GITHUB_SHA" --title "MicVSTRouter $VERSION" --notes-file "$notes"
